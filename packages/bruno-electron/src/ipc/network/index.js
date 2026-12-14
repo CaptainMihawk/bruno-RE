@@ -1,14 +1,14 @@
+const { setTimeout } = require('node:timers/promises');
 const https = require('https');
 const axios = require('axios');
 const path = require('path');
 const { applyOAuth1ToRequest } = require('@usebruno/requests');
 const { buildScriptedEntry } = require('@usebruno/requests').scripting;
 const qs = require('qs');
-const decomment = require('decomment');
 const contentDispositionParser = require('content-disposition');
 const mime = require('mime-types');
-const { ipcMain } = require('electron');
-const { each, get, extend, cloneDeep, merge } = require('lodash');
+const { app, ipcMain } = require('electron');
+const { each, get, extend, cloneDeep, merge, omit } = require('lodash');
 const { NtlmClient } = require('axios-ntlm');
 const { VarsRuntime, AssertRuntime, ScriptRuntime, TestRuntime, formatErrorWithContextV2, trackUnresolvedVariables, getUnresolvedVariableCollector } = require('@usebruno/js');
 const { encodeUrl, hasExplicitScheme, DEFAULT_MAX_REDIRECTS } = require('@usebruno/common').utils;
@@ -19,7 +19,9 @@ const {
   addDigestInterceptor,
   addEdgeGridInterceptor,
   applySentHeadersToRequest,
-  measureResponseTime
+  measureResponseTime,
+  resolveRequestHttpVersion,
+  getCollectionHttpVersion
 } = require('@usebruno/requests');
 const prepareGqlIntrospectionRequest = require('./prepare-gql-introspection-request');
 const { prepareRequest } = require('./prepare-request');
@@ -46,8 +48,12 @@ const { registerWsEventHandlers } = require('./ws-event-handlers');
 const { getCertsAndProxyConfig, buildCertsAndProxyConfig } = require('./cert-utils');
 const { easterEggResponse } = require('../../utils/woof');
 const { createRunnerExchangeEmitters } = require('./runner-exchange');
-const { saveRunnerResponseBody } = require('../../services/runner-exchange');
+const { runnerExchanges } = require('../../services/runner-exchange');
 const { buildFormUrlEncodedPayload, isFormData, getMediaType, extractBoundaryFromContentType } = require('@usebruno/common').utils;
+const { requestExchanges } = require('../../services/request-exchange');
+const { singleRequestEntries } = require('../../services/single-request-entries');
+const { transaction } = require('../../services/sqlite');
+const { notifyRequestExchangesChanged } = require('../sqlite');
 
 const ERROR_OCCURRED_WHILE_EXECUTING_REQUEST = 'Error occurred while executing the request!';
 
@@ -58,7 +64,7 @@ const saveCookies = (url, headers) => {
       setCookieHeaders = Array.isArray(headers['set-cookie'])
         ? headers['set-cookie']
         : [headers['set-cookie']];
-      for (let setCookieHeader of setCookieHeaders) {
+      for (const setCookieHeader of setCookieHeaders) {
         if (typeof setCookieHeader === 'string' && setCookieHeader.length) {
           addCookieToJar(setCookieHeader, url);
         }
@@ -165,6 +171,17 @@ const configureRequest = async (
 
   const { promptVariables = {} } = collection;
   let { proxyMode, proxyModeReason, proxyConfig, httpsAgentRequestFields, interpolationOptions } = certsAndProxyConfig;
+
+  // Resolve the HTTP version. The collection setting overrides the app preference; graphql requests
+  // use the collection's GraphQL setting (requestSettings.graphql.httpVersion), others the HTTP setting.
+  // NTLM always uses HTTP/1.1.
+  const brunoConfig = getBrunoConfig(collectionUid, collection);
+  const httpVersionMode = resolveRequestHttpVersion({
+    usesNtlm: Boolean(request.ntlmConfig),
+    collectionHttpVersion: getCollectionHttpVersion(brunoConfig, request.mode),
+    fallback: preferencesUtil.getHttpVersion()
+  });
+
   const axiosInstance = makeAxiosInstance({
     proxyMode,
     proxyModeReason,
@@ -173,7 +190,8 @@ const configureRequest = async (
     httpsAgentRequestFields,
     interpolationOptions,
     followRedirects,
-    forwardAuthorizationHeader
+    forwardAuthorizationHeader,
+    httpVersionMode
   });
 
   if (request.ntlmConfig) {
@@ -483,6 +501,29 @@ const registerNetworkIpc = (mainWindow) => {
 
   const { sendRunnerRequestSent, sendRunnerResponseReceived } = createRunnerExchangeEmitters(mainWindow);
 
+  const historyLogger = (workspaceUid, collectionUid, itemUid, requestUid) => async (logData) => {
+    // Opened before the first await, so later legs can be stored without waiting for this one.
+    if (logData.request) {
+      let opened = false;
+      try {
+        transaction(() => {
+          opened = requestExchanges.open(requestUid, logData.request);
+          if (opened) {
+            singleRequestEntries.add({ requestUid, workspaceUid, collectionUid, itemUid: itemUid || requestUid, createdAt: logData.createdAt });
+          }
+        });
+      } catch (error) {
+        console.error('[request] failed to open exchange', requestUid, error);
+        return;
+      }
+      if (!opened) return;
+    }
+    const changed = await requestExchanges.store({ requestUid, ...logData });
+    if (changed && !mainWindow.isDestroyed()) {
+      notifyRequestExchangesChanged(mainWindow);
+    }
+  };
+
   const notifyScriptExecution = ({
     channel, // 'main:run-request-event' | 'main:run-folder-event'
     basePayload, // request-level or runner-level identifiers
@@ -609,7 +650,7 @@ const registerNetworkIpc = (mainWindow) => {
     if (requestScript?.length) {
       const scriptRuntime = new ScriptRuntime({ runtime: scriptingConfig?.runtime });
       scriptResult = await scriptRuntime.runRequestScript(
-        decomment(requestScript, { space: true }),
+        requestScript,
         request,
         envVars,
         runtimeVariables,
@@ -738,7 +779,7 @@ const registerNetworkIpc = (mainWindow) => {
     if (responseScript?.length) {
       const scriptRuntime = new ScriptRuntime({ runtime: scriptingConfig?.runtime });
       scriptResult = await scriptRuntime.runResponseScript(
-        decomment(responseScript, { space: true }),
+        responseScript,
         request,
         response,
         envVars,
@@ -760,15 +801,24 @@ const registerNetworkIpc = (mainWindow) => {
     return scriptResult;
   };
 
-  const runRequest = async ({ item, collection, envVars, processEnvVars, runtimeVariables, runInBackground = false, callerBru = null, parentExecutionMode = null, parentRunnerEventData = null, parentRequestUid = null, parentUnresolvedVariables = null }) => {
+  const runRequest = async ({ item, collection, workspaceUid, envVars, processEnvVars, runtimeVariables, runInBackground = false, callerBru = null, parentExecutionMode = null, parentRunnerEventData = null, parentRequestUid = null, parentUnresolvedVariables = null }) => {
     const collectionUid = collection.uid;
+    const itemUid = item?.uid;
     const collectionPath = collection.pathname;
     const cancelTokenUid = uuid();
     // Nested bru.runRequest() invocations have no item.requestUid; inherit the parent's
     // so script-driven variable updates aren't dropped by the renderer's requestUid gate.
     const requestUid = item.requestUid || parentRequestUid || uuid();
+    const exchangeUid = parentRequestUid && !item.requestUid ? uuid() : requestUid;
     let unresolvedVariables = null;
 
+    const itemHistoryLogger = runInBackground ? async () => {} : historyLogger(workspaceUid, collectionUid, itemUid, exchangeUid);
+    const finishExchange = (response) => {
+      const { method, url } = (item.draft || item).request || {};
+      itemHistoryLogger({ request: { method, url, headers: {} }, createdAt: Date.now() });
+      itemHistoryLogger({ response: omit(response, ['requestSent', 'cancelTokenUid', 'stream', 'sseChunks']), disableParsingResponseJson: Boolean(request?.__brunoDisableParsingResponseJson) });
+      return response;
+    };
     const runRequestByItemPathname = async (relativeItemPathname, callerBru) => {
       return new Promise(async (resolve, reject) => {
         const format = getCollectionFormat(collection.pathname);
@@ -818,7 +868,7 @@ const registerNetworkIpc = (mainWindow) => {
           const startedAt = Date.now();
           let res, err;
           try {
-            res = await runRequest({ item: _item, collection, envVars, processEnvVars, runtimeVariables, runInBackground: true, callerBru, parentExecutionMode, parentRunnerEventData, parentRequestUid: requestUid, parentUnresolvedVariables: unresolvedVariables });
+            res = await runRequest({ item: _item, collection, workspaceUid, envVars, processEnvVars, runtimeVariables, runInBackground: true, callerBru, parentExecutionMode, parentRunnerEventData, parentRequestUid: requestUid, parentUnresolvedVariables: unresolvedVariables });
           } catch (e) {
             err = e;
           }
@@ -895,7 +945,13 @@ const registerNetworkIpc = (mainWindow) => {
     });
 
     const abortController = new AbortController();
-    const request = await prepareRequest(item, collection, abortController);
+    let request;
+    try {
+      request = await prepareRequest(item, collection, abortController);
+    } catch (error) {
+      finishExchange({ error: error.message || ERROR_OCCURRED_WHILE_EXECUTING_REQUEST });
+      throw error;
+    }
     if (!runInBackground || parentUnresolvedVariables) {
       unresolvedVariables = trackUnresolvedVariables(request, parentUnresolvedVariables);
     }
@@ -997,6 +1053,7 @@ const registerNetworkIpc = (mainWindow) => {
       });
 
       if (preRequestError) {
+        finishExchange({ error: preRequestError.message || ERROR_OCCURRED_WHILE_EXECUTING_REQUEST });
         return Promise.reject(preRequestError);
       }
 
@@ -1030,6 +1087,8 @@ const registerNetworkIpc = (mainWindow) => {
         timestamp: Date.now()
       };
 
+      itemHistoryLogger({ request: requestSent, createdAt: Date.now() });
+
       !runInBackground && mainWindow.webContents.send('main:run-request-event', {
         type: 'request-sent',
         requestSent,
@@ -1046,6 +1105,7 @@ const registerNetworkIpc = (mainWindow) => {
           collectionUid,
           credentialsId: request?.oauth2Credentials?.credentialsId,
           ...(request?.oauth2Credentials?.folderUid ? { folderUid: request.oauth2Credentials.folderUid } : { itemUid: item.uid }),
+          requestUid: exchangeUid,
           debugInfo: request?.oauth2Credentials?.debugInfo,
           // When invoked via bru.runRequest from inside the Runner, route the oauth2 timeline
           // entry onto the outer runner item instead of leaking into collection.timeline.
@@ -1089,12 +1149,12 @@ const registerNetworkIpc = (mainWindow) => {
         if (axios.isCancel(error)) {
           // we are not rejecting the promise here and instead returning a response object with `error` which is handled in the `send-http-request` invocation
           // timeline prop won't be accessible in the usual way in the renderer process if we reject the promise
-          return {
+          return finishExchange({
             statusText: 'REQUEST_CANCELLED',
             isCancel: true,
             error: 'REQUEST_CANCELLED',
             timeline: error.timeline
-          };
+          });
         }
         if (error?.response) {
           response = error.response;
@@ -1112,11 +1172,11 @@ const registerNetworkIpc = (mainWindow) => {
           // if it's not a network error, don't continue
           // we are not rejecting the promise here and instead returning a response object with `error` which is handled in the `send-http-request` invocation
           // timeline prop won't be accessible in the usual way in the renderer process if we reject the promise
-          return {
+          return finishExchange({
             statusText: error.statusText,
             error: error.message || ERROR_OCCURRED_WHILE_EXECUTING_REQUEST,
             timeline: error.timeline
-          };
+          });
         }
       }
 
@@ -1225,7 +1285,7 @@ const registerNetworkIpc = (mainWindow) => {
           let testError = null;
 
           try {
-            testResults = await testRuntime.runTests(decomment(testFile, { space: true }),
+            testResults = await testRuntime.runTests(testFile,
               request,
               response,
               envVars,
@@ -1298,6 +1358,17 @@ const registerNetworkIpc = (mainWindow) => {
           } catch (error) {
             console.error('Error rebuilding response body from SSE chunks:', error);
           }
+          finishExchange({
+            status: response.status,
+            statusText: response.statusText,
+            headers: response.headers,
+            data: response.data,
+            dataBuffer: response.dataBuffer.toString('base64'),
+            size: Buffer.byteLength(response.dataBuffer),
+            duration: response.responseTime,
+            url: response.request ? response.request.protocol + '//' + response.request.host + response.request.path : null,
+            timeline: response.timeline
+          });
           runPostScripts()
             .finally(reportUnresolvedVariables)
             .catch((error) => {
@@ -1308,9 +1379,10 @@ const registerNetworkIpc = (mainWindow) => {
         await runPostScripts();
       }
 
-      return {
+      const result = {
         status: response.status,
         statusText: response.statusText,
+        httpVersion: response.httpVersion || response?.request?.res?.httpVersion || '1.1',
         headers: response.headers,
         data: response.data,
         stream: isResponseStream ? axiosDataStream : null,
@@ -1323,17 +1395,38 @@ const registerNetworkIpc = (mainWindow) => {
         timeline: response.timeline,
         requestSent
       };
+      // A stream's response is stored once it closes and its body is rebuilt.
+      return isResponseStream ? result : finishExchange(result);
     } catch (error) {
       deleteCancelToken(cancelTokenUid);
+      // A failed authorization has no credentials for `main:credentials-update`, but the hops it made
+      // before failing explain the failure, so they still reach the timeline.
+      if (request.oauth2 && error?.debugInfo) {
+        if (parentRunnerEventData) {
+          mainWindow.webContents.send('main:run-folder-event', {
+            type: 'oauth2-debug',
+            ...parentRunnerEventData,
+            debugInfo: error.debugInfo
+          });
+        } else {
+          mainWindow.webContents.send('main:oauth2-authorization-failed', {
+            collectionUid,
+            folderUid: request.oauth2Credentials?.folderUid,
+            itemUid: item.uid,
+            timestamp: Date.now(),
+            debugInfo: error.debugInfo
+          });
+        }
+      }
 
       // we are not rejecting the promise here and instead returning a response object with `error` which is handled in the `send-http-request` invocation
       // timeline prop won't be accessible in the usual way in the renderer process if we reject the promise
-      return {
+      return finishExchange({
         status: error?.status,
         error: error?.message || ERROR_OCCURRED_WHILE_EXECUTING_REQUEST,
         timeline: error?.timeline,
         requestSent
-      };
+      });
     } finally {
       reportUnresolvedVariables();
     }
@@ -1384,12 +1477,23 @@ const registerNetworkIpc = (mainWindow) => {
   };
 
   // handler for sending http request
-  ipcMain.handle('send-http-request', async (event, item, collection, environment, runtimeVariables) => {
+  ipcMain.handle('send-http-request', async (event, item, collection, environment, runtimeVariables, workspaceUid) => {
+    if (typeof workspaceUid !== 'string' || !workspaceUid) {
+      return { error: 'A request needs a workspace' };
+    }
     let seq = 0;
     const collectionUid = collection.uid;
     const envVars = getEnvVars(environment);
     const processEnvVars = getProcessEnvVars(collectionUid);
-    const response = await runRequest({ item, collection, envVars, processEnvVars, runtimeVariables, runInBackground: false });
+    const response = await runRequest({
+      item,
+      collection,
+      workspaceUid,
+      envVars,
+      processEnvVars,
+      runtimeVariables,
+      runInBackground: false
+    });
     if (response.stream) {
       const stream = response.stream;
       response.stream = { running: response.status >= 200 && response.status < 300 };
@@ -1640,13 +1744,17 @@ const registerNetworkIpc = (mainWindow) => {
 
         let currentRequestIndex = 0;
         let nJumps = 0; // count the number of jumps to avoid infinite loops
-        while (currentRequestIndex < folderRequests.length) {
-          // user requested to cancel runner
+        let isFirstRequest = true;
+        const throwIfRunCancelled = () => {
           if (abortController.signal.aborted) {
-            let error = new Error('Runner execution cancelled');
+            const error = new Error('Runner execution cancelled');
             error.isCancel = true;
             throw error;
           }
+        };
+
+        while (currentRequestIndex < folderRequests.length) {
+          throwIfRunCancelled();
 
           stopRunnerExecution = false;
 
@@ -1699,6 +1807,27 @@ const registerNetworkIpc = (mainWindow) => {
             });
             currentRequestIndex++;
             continue;
+          }
+
+          if (!isFirstRequest && delay > 0) {
+            await setTimeout(delay, undefined, { signal: abortController.signal }).catch(() => {});
+          }
+          isFirstRequest = false;
+
+          if (abortController.signal.aborted) {
+            mainWindow.webContents.send('main:run-folder-event', {
+              type: 'runner-request-skipped',
+              error: 'Runner execution cancelled',
+              responseReceived: {
+                status: 'skipped',
+                statusText: 'Runner execution cancelled',
+                data: null,
+                responseTime: 0,
+                headers: null
+              },
+              ...eventData
+            });
+            throwIfRunCancelled();
           }
 
           const request = await prepareRequest(item, collection, abortController);
@@ -1895,18 +2024,6 @@ const registerNetworkIpc = (mainWindow) => {
 
             let response, responseTime;
             try {
-              if (delay && !Number.isNaN(delay) && delay > 0) {
-                const delayPromise = new Promise((resolve) => setTimeout(resolve, delay));
-
-                const cancellationPromise = new Promise((_, reject) => {
-                  abortController.signal.addEventListener('abort', () => {
-                    reject(new Error('Cancelled'));
-                  });
-                });
-
-                await Promise.race([delayPromise, cancellationPromise]);
-              }
-
               /** @type {import('axios').AxiosResponse} */
               response = await axiosInstance(refreshExplicitHeaderNames(request));
               response.data = await promisifyStream(response.data, currentAbortController, false);
@@ -1932,6 +2049,7 @@ const registerNetworkIpc = (mainWindow) => {
                 responseReceived: {
                   status: response.status,
                   statusText: response.statusText,
+                  httpVersion: response.httpVersion || response?.request?.res?.httpVersion || '1.1',
                   headers: response.headers,
                   duration: response.responseTime,
                   dataBuffer: dataBuffer.toString('base64'),
@@ -2084,7 +2202,7 @@ const registerNetworkIpc = (mainWindow) => {
               try {
                 const testRuntime = new TestRuntime({ runtime: scriptingConfig?.runtime });
                 testResults = await testRuntime.runTests(
-                  decomment(testFile, { space: true }),
+                  testFile,
                   request,
                   response,
                   envVars,
@@ -2147,6 +2265,15 @@ const registerNetworkIpc = (mainWindow) => {
               mainWindow.webContents.send('main:cookies-update', safeParseJSON(safeStringifyJSON(domainsWithCookiesTest)));
             }
           } catch (error) {
+            // The hops made before a failed authorization explain the failure.
+            if (request.oauth2 && error?.debugInfo) {
+              mainWindow.webContents.send('main:run-folder-event', {
+                type: 'oauth2-debug',
+                ...eventData,
+                debugInfo: error.debugInfo
+              });
+            }
+
             mainWindow.webContents.send('main:run-folder-event', {
               type: 'error',
               error: error ? error.message : 'An error occurred while running the request',
@@ -2257,11 +2384,14 @@ const registerNetworkIpc = (mainWindow) => {
         );
       };
 
-      const dirPath = path.dirname(pathname);
+      const dirPath = pathname ? path.dirname(pathname) : app.getPath('downloads');
       const fileName = determineFileName();
       const filePath = await chooseFileToSave(mainWindow, path.join(dirPath, fileName));
       if (filePath && !response.dataBuffer && typeof response.storedRequestUid === 'string') {
-        await saveRunnerResponseBody(response.storedRequestUid, filePath);
+        // TODO(chirag): The renderer's storedIn picks the statement here. Drop it once runner exchanges
+        // move to request_exchanges and there is a single table to read the body from.
+        const exchanges = response.storedIn === 'request' ? requestExchanges : runnerExchanges;
+        await exchanges.saveBody(response.storedRequestUid, filePath);
         return { success: true, filePath };
       }
       if (filePath) {
